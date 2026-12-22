@@ -1,5 +1,5 @@
 # This example prepares a network namespace with a veth pair and a NAT rule.
-# It then launches bubblewrap inside the namespace with the preconfigured network so that the sandbox can access the internet but not the host, and can also listen such that the host can connect to it.
+# It then launches bubblewrap inside the namespace with the preconfigured network so that the sandbox can access the internet, and can also listen such that the host can connect to it. It adds no firewall rules, so the sandbox can reach the host too; internet-and-metadata-only-nft.sh blocks that.
 
 #!/bin/bash
 set -e

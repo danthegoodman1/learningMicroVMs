@@ -20,6 +20,10 @@ GATEWAY="192.168.100.1"
 # Metadata service configuration - the sandbox can reach this endpoint
 METADATA_PORT="8080"  # Port where metadata service listens on host
 
+# Private, carrier-grade NAT, and link-local ranges the sandbox may not reach.
+# This also blocks a DNS resolver on the LAN; give the sandbox a public one.
+PRIVATE_NETS="10.0.0.0/8,100.64.0.0/10,169.254.0.0/16,172.16.0.0/12,192.168.0.0/16"
+
 # nftables table name (makes cleanup easy - just delete the whole table)
 NFT_TABLE="sandbox_filter"
 
@@ -84,6 +88,9 @@ table ip $NFT_TABLE {
 
         # Allow return traffic to sandbox
         oifname "$VETH_HOST" ct state established,related accept
+
+        # Drop sandbox -> private networks, including those behind the external interface
+        iifname "$VETH_HOST" ip daddr { $PRIVATE_NETS } drop
 
         # Allow sandbox -> internet (external interface only)
         iifname "$VETH_HOST" oifname "$EXT_IF" accept

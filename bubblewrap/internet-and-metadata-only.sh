@@ -18,6 +18,10 @@ GATEWAY="192.168.100.1"
 # Metadata service configuration - the sandbox can reach this endpoint
 METADATA_PORT="8080"  # Port where metadata service listens on host
 
+# Private, carrier-grade NAT, and link-local ranges the sandbox may not reach.
+# This also blocks a DNS resolver on the LAN; give the sandbox a public one.
+PRIVATE_NETS="10.0.0.0/8,100.64.0.0/10,169.254.0.0/16,172.16.0.0/12,192.168.0.0/16"
+
 # --- Determine external interface for NAT ---
 EXT_IF=$(ip route | grep '^default' | awk '{print $5}' | head -n1)
 if [ -z "$EXT_IF" ]; then
@@ -63,6 +67,8 @@ sudo iptables -A INPUT -i "$VETH_HOST" -j DROP
 # FORWARD chain: traffic being routed through the host
 # Allow: return traffic for established connections
 sudo iptables -A FORWARD -o "$VETH_HOST" -m state --state ESTABLISHED,RELATED -j ACCEPT
+# Drop: private networks, including those behind the external interface
+sudo iptables -A FORWARD -i "$VETH_HOST" -d "$PRIVATE_NETS" -j DROP
 # Allow: new outbound connections to the internet (via external interface only)
 sudo iptables -A FORWARD -i "$VETH_HOST" -o "$EXT_IF" -j ACCEPT
 # Drop: everything else (local networks, other interfaces, etc.)
@@ -111,6 +117,7 @@ echo "Cleaning up..."
 # Remove iptables rules (in reverse order)
 sudo iptables -D FORWARD -i "$VETH_HOST" -j DROP 2>/dev/null || true
 sudo iptables -D FORWARD -i "$VETH_HOST" -o "$EXT_IF" -j ACCEPT 2>/dev/null || true
+sudo iptables -D FORWARD -i "$VETH_HOST" -d "$PRIVATE_NETS" -j DROP 2>/dev/null || true
 sudo iptables -D FORWARD -o "$VETH_HOST" -m state --state ESTABLISHED,RELATED -j ACCEPT 2>/dev/null || true
 sudo iptables -D INPUT -i "$VETH_HOST" -j DROP 2>/dev/null || true
 sudo iptables -D INPUT -i "$VETH_HOST" -p tcp --dport "$METADATA_PORT" -j ACCEPT 2>/dev/null || true
