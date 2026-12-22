@@ -1,5 +1,9 @@
 # Firecracker Snapshot Benchmark
 
+This benchmark uses a stock kernel, a shell-script init, and a serial-console
+marker, so every VMM in this repo can run the same test. For the lowest start
+times on Firecracker, see [`../../fast-start/`](../../fast-start/).
+
 This is a small SnapStart-style demo:
 
 1. Copy the rootfs and inject `/snapshot-init.sh`.

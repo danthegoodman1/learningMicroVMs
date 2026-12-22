@@ -15,7 +15,7 @@ This example adds an AWS-style metadata service to Firecracker VMs.
 
 ```bash
 # Start firecracker (socket must exist before spawn.sh)
-sudo firecracker --api-sock /tmp/firecracker.socket
+../server.sh
 ```
 
 ### Terminal 2: Spawn the VM
@@ -33,7 +33,7 @@ sudo ./metadata-server.sh
 ### Terminal 4: Test from inside the VM
 
 ```bash
-ssh -i ./ubuntu-22.04.id_rsa root@172.16.0.2
+ssh -i ../ubuntu-22.04.id_rsa root@172.16.0.2
 
 # Inside the VM:
 curl http://169.254.169.254/

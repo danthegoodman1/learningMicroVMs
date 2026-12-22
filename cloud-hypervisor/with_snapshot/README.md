@@ -1,5 +1,9 @@
 # Cloud Hypervisor Snapshot Benchmark
 
+This benchmark uses a stock kernel, a shell-script init, and a serial-console
+marker, so every VMM in this repo can run the same test. For the lowest start
+times on Cloud Hypervisor, see [`../../fast-start/`](../../fast-start/).
+
 This mirrors the Firecracker snapshot demo with Cloud Hypervisor:
 
 1. Copy the rootfs and inject `/snapshot-init.sh`.

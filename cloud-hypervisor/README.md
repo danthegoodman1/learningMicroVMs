@@ -1,10 +1,18 @@
-# Cloud Hypervisor TAP Demos
+# Cloud Hypervisor Demos
 
-These demos mirror the Firecracker examples with Cloud Hypervisor:
+The first four demos mirror the Firecracker examples:
 
 - `spawn.sh` boots a VM with TAP networking, NAT, SSH, DNS, and internet access.
-- `with_metadata/spawn.sh` adds a fake IMDS-style service at `169.254.169.254`.
-- `with_mounting/spawn_overlay.sh` boots a read-only rootfs with a writable overlay.
+- [`with_metadata/`](with_metadata/) adds a fake IMDS-style service at `169.254.169.254`.
+- [`with_mounting/`](with_mounting/) boots a read-only rootfs with a writable overlay.
+- [`with_snapshot/`](with_snapshot/) benchmarks snapshot and restore.
+- [`with_virtiofs/`](with_virtiofs/) shares a host directory through stock `virtiofsd`.
+- [`with_custom_virtiofs/`](with_custom_virtiofs/) shares one through a custom Rust
+  daemon, hotplugs it, and keeps it mounted across snapshot and restore.
+
+[`../fast-start/`](../fast-start/) has the fastest boot and restore
+configurations. [`../memory-hotplug/`](../memory-hotplug/) and
+[`../overcommit-demo/`](../overcommit-demo/) also cover Cloud Hypervisor.
 
 ## Setup
 
