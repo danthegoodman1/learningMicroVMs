@@ -1,11 +1,8 @@
-checkpointing/rootfs
-checkpointing/pid.txt
-checkpointing/ckpt
+checkpointing-runsc/rootfs
+checkpointing-runsc/pid.txt
+checkpointing-runsc/ckpt
 
 deno-criu/images
-runc-network/rootfs
-runc-network/pid.txt
-runc-network/ckpt
 
 node_modules
 
