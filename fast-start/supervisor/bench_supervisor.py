@@ -7,6 +7,7 @@ huge=always tmpfs at /mnt/vmbench-hugetmp; ../reproduce.sh does all of this):
     CPUS=0,1,2,3,4,5,6,7 python3 bench_supervisor.py [runs] [name,name,...|@set]
     CPUS=0,1,2,3,4,5,6,7 python3 bench_supervisor.py clones
     CPUS=0,1,2,3,4,5,6,7 python3 bench_supervisor.py clones-control
+    CPUS=0,1,2,3,4,5,6,7 python3 bench_supervisor.py hook-checks   (exits 1 if any check fails)
 @set runs one of the named sets in SETS, the variants behind each
 ../reproduce.sh group. Rows append to RESULTS (default ../work/supervisor-results.jsonl).
 KERNEL picks the guest kernel (default full). PIPELINE=1 sends START in the
@@ -19,7 +20,10 @@ Tiers (the clock starts at T0 in each):
   prespawn  VMM already running; T0, load snapshot, START
   paused    snapshot already loaded and paused; T0, resume, START
 The clock stops when the host hears from the customer's process: a UDP report
-from child_probe, or the first HTTP response from py_child.py.
+from child_probe, or the first HTTP response from py_child.py or hook/app.py.
+
+Children ending in "_hook" start their Python before the snapshot, through
+hook/python_hook.py; the others start it after the restore.
 
 Variants with "tenant" restore a generic base snapshot and give it the
 tenant's disk after T0. "attach" picks how:
@@ -83,14 +87,37 @@ CHILDREN = {
         "warmrun": ["/usr/bin/python3 -c 'import http.server, json, random, socketserver'"],
         "result": "http",
     },
+    "app": {
+        "argv": ["/usr/bin/python3", "/hook/app.py"],
+        "warm": ["/hook", "/py_child.py"],
+        "warmrun": ["cd /hook && /usr/bin/python3 -c 'import app_imports'"],
+        "result": "http",
+    },
+    "probe": {
+        "argv": ["/usr/bin/python3", "/hook/clone_probe.py"],
+        "warm": ["/hook"],
+        "warmrun": [],
+        "result": "http",
+    },
 }
+
+
+def with_hook(child, *options):
+    hook = ["/usr/bin/python3", "/hook/python_hook.py", *options, "--"]
+    return {**child, "warmrun": [], "hook": hook, "hook_env": {"HOME": "/root"}}
+
+
+HTTP_HOOK = ("--import", "json", "--import", "random", "--import", "http.server", "--prime", "/hook/prime_http.py")
+CHILDREN["py_hook"] = with_hook(CHILDREN["py"], *HTTP_HOOK)
+CHILDREN["app_hook"] = with_hook(CHILDREN["app"], "--import", "app_imports", *HTTP_HOOK)
+CHILDREN["probe_hook"] = with_hook(CHILDREN["probe"], *HTTP_HOOK, "--prime", "/hook/clone_prime.py")
 
 
 def guest(v):
     """Fill in kernel command line and image for a variant."""
     d = dict(v)
     base = "reboot=k panic=1 quiet 8250.nr_uarts=0" + (" pci=off" if v["vmm"] == "fc" else "")
-    if (v["child"] == "py" or v.get("disk")) and not v.get("tenant"):
+    if (v["child"] != "c" or v.get("disk")) and not v.get("tenant"):
         d["rootfs"] = "sv-ubuntu"
         d["cmdline"] = base + " init=/supervisor" + (" root=/dev/vda ro" if v["vmm"] == "ch" else "")
     else:
@@ -262,7 +289,7 @@ def make_snapshot(v, s, snapdir):
         if v.get("tenant"):
             ctl.prepare(c)  # the base snapshot knows nothing about the tenant
         else:
-            ctl.prepare(c, child["warm"], child["warmrun"])
+            ctl.prepare(c, child["warm"], child["warmrun"], child.get("hook", ()), child["argv"], child.get("hook_env"))
         c.close()
         time.sleep(v.get("settle", 0.3))
         if v["vmm"] == "fc":
@@ -480,6 +507,18 @@ SETS["supervisor"] = list(MATRIX)
 SETS["supervisor-tiny"] = [f"{vmm}_{child}_{tier}" for vmm in ("fc", "ch") for child in ("c", "py")
                       for tier in ("cold", "restore", "prespawn", "paused")]
 
+# Python started after the restore, or before the snapshot through a hook.
+# Named <vmm>_<py|app>[_hook]_<tier>; the fc_py_* and ch_py_* rows are above.
+SETS["hook"] = []
+for vmm in ("fc", "ch"):
+    for child in ("py", "py_hook", "app", "app_hook"):
+        for tier in ("restore", "prespawn", "paused"):
+            v = dict(MATRIX[f"{vmm}_py_{tier}"], child=child)
+            if "snapdir" in v:
+                v["snapdir"] = f"{THP_TMPFS}/sv-snap-fc-{child}"
+            MATRIX[f"{vmm}_{child}_{tier}"] = v
+            SETS["hook"].append(f"{vmm}_{child}_{tier}")
+
 # Restore (or resume) a generic base snapshot and give it an OCI image (the
 # scratch image for the C probe, precompiled Python for py): how the disk
 # arrives, its filesystem, and whether the root gets a tmpfs overlay ("ro"
@@ -568,6 +607,111 @@ def check_clones(s, n=3, age=2.0, fixups=True):
                   f"clocks within 5 ms: {all(abs(r['clock_err_ms']) < 5 for r in rows)}", flush=True)
 
 
+# State clone_probe.py reports that must differ between VMs restored from one
+# snapshot, and state a hook cannot make differ.
+MUST_DIFFER = ("id", "random", "secrets", "uuid4", "tls", "tempname")
+SHARED_BY_HOOK = ("str_hash", "exe_base", "libc_base", "canary")
+
+
+def check_hook(s, n=4):
+    """Check that a runtime started before the snapshot gives each VM its own
+    randomness and environment, and that unsafe requests fail. Returns the
+    number of failed checks."""
+    failures = 0
+
+    def check(ok, what):
+        nonlocal failures
+        failures += not ok
+        print(f"   {'ok  ' if ok else 'FAIL'}  {what}", flush=True)
+
+    def refused(call, reason):
+        try:
+            call()
+        except (RuntimeError, ConnectionError) as e:
+            check(reason in str(e), f"refused: {e}")
+        else:
+            check(False, f"accepted, but should fail with: {reason}")
+
+    for vmm in ("fc", "ch"):
+        normal = {}
+        for child in ("probe", "probe_hook"):
+            v = guest({"vmm": vmm, "child": child, "tier": "restore", "kernel": KERNEL})
+            snapdir = f"{RUN}/sv-check-{vmm}"
+            make_snapshot(v, s, snapdir)
+            time.sleep(2)
+            rows = [run_once(v, s, snapdir, f"clone-{i + 1}") for i in range(n)]
+            reports = [r["report"] for r in rows]
+            print(f"== {vmm} / {child}: {n} VMs from one snapshot")
+            check(all(r["id"] == row["instance"] for r, row in zip(reports, rows)), "each VM got its own env")
+            for key in MUST_DIFFER + SHARED_BY_HOOK:
+                distinct = len({r[key] for r in reports})
+                if child == "probe_hook" and key in SHARED_BY_HOOK:
+                    print(f"   note  {key}: {distinct} distinct of {n} (known limit of a hook)")
+                else:
+                    check(distinct == n, f"{key}: {distinct} distinct of {n}")
+            check(all(abs(r["clock_err_ms"]) < 5 for r in rows), "clocks within 5 ms of the host")
+            looks = {k: reports[0][k] for k in ("env", "argv", "main", "path0", "sid_ok", "tzname", "tempdir")}
+            if child == "probe":
+                normal = looks
+            else:
+                check(looks == normal, "env names, argv, __main__, sys.path[0], session, TZ and temp dir match a normal start")
+            shutil.rmtree(snapdir)
+
+        # The rest needs no snapshot: one booted VM per hook.
+        v = guest({"vmm": vmm, "child": "probe_hook", "tier": "cold", "kernel": KERNEL})
+        child = CHILDREN["probe_hook"]
+
+        def booted(argv=child["argv"], hook=child["hook"], warmrun=()):
+            unlink(API, VSOCK)
+            p = spawn_fc(v, None, fc_cfg(v)) if vmm == "fc" else spawn_ch(v)
+            c = ctl.connect(VSOCK, timeout=30)
+            return p, c, lambda: ctl.prepare(c, warmrun=warmrun, hook=hook, argv=argv, env=child["hook_env"])
+
+        print(f"== {vmm} / requests a hook must refuse")
+        p, c, prepare = booted()
+        try:
+            prepare()
+            env = {**child_env("checked"), "TZ": "JST-9", "TMPDIR": "/run"}
+            argv = child["argv"]
+            refused(lambda: ctl.start(c, ["/usr/bin/python3", "/py_child.py"], env), "argv differs")
+            refused(lambda: ctl.start(c, argv + ["--extra"], env), "argv differs")
+            refused(lambda: ctl.start(c, argv, env, cwd="/tmp"), "cwd differs")
+            refused(lambda: ctl.start(c, argv, env, rootfs="/dev/vda"), "rootfs= does not work")
+            refused(lambda: ctl.start(c, argv, env, fixups=False), "needs time_ns and seed")
+            refused(lambda: ctl.start(c, argv, {**env, "PYTHONPATH": "/x"}), "PYTHONPATH")
+            refused(lambda: ctl.start(c, argv, {**env, "PROBE_CONFIG": "x"}), "PROBE_CONFIG")
+            refused(lambda: ctl.start(c, argv, {k: x for k, x in env.items() if k != "HOME"}), "HOME")
+            refused(prepare, "already prepared")
+            reply = ctl.start(c, argv, env)
+            _, _, r = wait_child(v, s)
+            check(r["id"] == "checked", "a valid START still works afterwards")
+            check(r["tzname"] == "JST" and r["tempdir"] == "/run", "TZ and TMPDIR from START apply")
+            check(int(reply["pid"]) == r["pid"], "START reports the app's pid")
+            refused(lambda: ctl.start(c, argv, env), "already started")
+        finally:
+            bench.kill(p)
+        for what, code in (("a running thread", "import threading, time; threading.Thread(target=time.sleep, args=(9,), daemon=True).start()"),
+                           ("an open socket", "import socket; keep = socket.socket(); __import__('sys').keep = keep"),
+                           ("a child process", "import os, time; os.fork() or time.sleep(9)"),
+                           ("ZeroDivisionError", "1 / 0")):
+            hook = ["/usr/bin/python3", "/hook/python_hook.py", "--prime", "/run/prime.py", "--"]
+            p, c, prepare = booted(hook=hook, warmrun=[f"cat > /run/prime.py <<'EOF'\n{code}\nEOF"])
+            try:
+                refused(prepare, what)
+            finally:
+                bench.kill(p)
+        p, c, prepare = booted(hook=["/usr/bin/python3", "-c", r"import os; os.write(3, b'\0\0\0\x0astatus=ok\0')"])
+        try:
+            prepare()
+            time.sleep(0.2)
+            refused(lambda: ctl.start(c, child["argv"], child_env("x")), "hook exited")
+            check(ctl.request(c, [("cmd", "PING")])["status"] == "ok", "the supervisor survives a hook that died")
+        finally:
+            bench.kill(p)
+    print(f"{failures} check(s) failed" if failures else "all checks passed")
+    return failures
+
+
 def main():
     if os.environ.get("CPUS"):
         os.sched_setaffinity(0, {int(c) for c in os.environ["CPUS"].split(",")})
@@ -580,6 +724,9 @@ def main():
     try:
         if len(sys.argv) > 1 and sys.argv[1] in ("clones", "clones-control"):
             check_clones(s, fixups=sys.argv[1] == "clones")
+        elif len(sys.argv) > 1 and sys.argv[1] == "hook-checks":
+            if check_hook(s):
+                sys.exit(1)
         else:
             runs = int(sys.argv[1]) if len(sys.argv) > 1 else 20
             only = None

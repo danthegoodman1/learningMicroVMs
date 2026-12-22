@@ -184,7 +184,7 @@ The customer's process starts after the restore, so it seeds its own PRNGs from 
 
 Medians of 20 runs on the `full` kernel; on `tiny`, cold boots took 4–8 ms less, restores 0–9 ms less (the most for Python on Cloud Hypervisor), and paused resumes stayed within 0.5 ms. The clock stops at the customer's process's first report: a UDP packet from the C program, or the first HTTP response from a Python `http.server`. Here the customer's files are baked into the snapshot; the next section attaches them after restore.
 
-Launching a static binary costs about 1 ms after a fresh restore and under 0.5 ms from a paused pool. The clock, RNG and network fixes take about 50 µs once memory is resident. Python's own startup takes 21–23 ms even in the best tier, and on-demand page faults stretch it to 30–45 ms. Heavy runtimes gain little from launching on restore. They need one snapshot per env config, or a hook that reads config after restore.
+Launching a static binary costs about 1 ms after a fresh restore and under 0.5 ms from a paused pool. The clock, RNG and network fixes take about 50 µs once memory is resident. Python's own startup takes 21–23 ms even in the best tier, and on-demand page faults stretch it to 30–45 ms. Heavy runtimes gain little from launching on restore. They need one snapshot per env config, or a hook that reads config after restore; `fast-start/supervisor/README.md` describes an opt-in one for Python and what it gives up.
 
 A clone check confirmed the fixes. One snapshot was restored three times, each clone behind a newly created TAP, on the `tiny` kernel without VMGenID:
 

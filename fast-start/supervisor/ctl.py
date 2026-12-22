@@ -65,7 +65,7 @@ def read_reply(s):
             k, _, v = rec.decode().partition("=")
             reply[k] = v
     if reply.get("status") != "ok":
-        raise RuntimeError(f"supervisor error: {reply}")
+        raise RuntimeError(f"supervisor error: {reply.get('error', reply)}")
     return reply
 
 
@@ -75,8 +75,17 @@ def request(s, records):
     return read_reply(s)
 
 
-def prepare(s, warm=(), warmrun=()):
-    return request(s, [("cmd", "PREPARE")] + [("warm", p) for p in warm] + [("warmrun", c) for c in warmrun])
+def prepare(s, warm=(), warmrun=(), hook=(), argv=(), env=None, cwd=None):
+    """Warm the guest before its snapshot. With `hook` (a command), also start
+    argv's runtime so the snapshot holds it ready; START must then repeat argv
+    and cwd. `env` ends up in the snapshot, so keep secrets out of it."""
+    records = [("cmd", "PREPARE")] + [("warm", p) for p in warm] + [("warmrun", c) for c in warmrun]
+    if hook:
+        records += [("hook", h) for h in hook] + [("arg", a) for a in argv]
+        records += [("env", f"{k}={v}") for k, v in (env or {}).items()]
+        if cwd:
+            records.append(("cwd", cwd))
+    return request(s, records)
 
 
 def start_records(argv, env, cwd=None, hostname=None, rootfs=None, rootfs_size=None, rootfs_fs=None,
