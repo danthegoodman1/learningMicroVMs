@@ -6,6 +6,10 @@ env vars over vsock, makes the clone unique, optionally switches root into the
 customer's own disk, and launches the customer's process. Nothing per-instance
 ever lands in the snapshot.
 
+By default the customer's runtime starts after the restore. An opt-in hook can
+start it before the snapshot instead, which is faster but gives up some
+isolation between VMs; see "Starting Python before the snapshot".
+
 ## Lifecycle
 
 1. **Boot and prepare.** The supervisor mounts `/dev`, `/proc`, `/sys`, `/run`
@@ -45,7 +49,7 @@ big-endian length followed by NUL-terminated `key=value` records:
 
 | Request | Records |
 | --- | --- |
-| `cmd=PREPARE` | `warm=<path>` (file or directory, repeatable), `warmrun=<shell command>` (repeatable) |
+| `cmd=PREPARE` | `warm=<path>` (file or directory, repeatable), `warmrun=<shell command>` (repeatable); to use a hook, `hook=<command element>` (repeatable) plus the `arg=`, `env=` and `cwd=` to start it with |
 | `cmd=START` | `time_ns=<unix ns>`, `seed=<hex>`, `env=K=V` and `arg=<argv element>` (repeatable), optional `cwd=`, `hostname=`, `rootfs=<device>`, `rootfs_size=<bytes>`, `rootfs_fs=<type>` (default `ext4`), `rootfs_opts=<mount options>`, `rootfs_overlay=0` |
 | `cmd=PING` | none |
 
@@ -117,6 +121,81 @@ image runs as root.
 precompiled, and a `FROM scratch` image holding only the C probe. It also
 builds inline-tail EROFS copies of the last two, for comparison.
 
+## Starting Python before the snapshot
+
+Python takes 21–23 ms to start even from a paused VM, and longer with more
+imports. `hook/python_hook.py` moves that work before the snapshot:
+
+1. `PREPARE` starts the hook, which imports the app's libraries, compiles its
+   script, and runs a *prime file* that exercises the code the first request
+   needs. The host then takes the snapshot.
+2. After the restore, `START` resets the clock and reseeds the kernel RNG as
+   usual, then goes to the hook.
+3. The hook forks. The child takes on `START`'s environment and runs the script
+   from its first line.
+
+```python
+hook = ["/usr/bin/python3", "/hook/python_hook.py", "--import", "http.server",
+        "--prime", "/hook/prime_http.py", "--"]
+argv = ["/usr/bin/python3", "/app.py"]
+ctl.prepare(c, hook=hook, argv=argv, env={"HOME": "/root"})
+# snapshot, restore, connect
+ctl.start(c, argv, {"HOME": "/root", "SECRET_TOKEN": token})
+```
+
+Time to the first HTTP response, medians of 20 runs on the `full` kernel. "App"
+is the same server behind the imports of a mid-sized app
+(`hook/app_imports.py`).
+
+| T0 is when the host... | | Firecracker | with hook | Cloud Hypervisor | with hook |
+| --- | --- | --- | --- | --- | --- |
+| spawns the VMM and restores | Python | 40.8 ms | 14.6 ms | 62.2 ms | 32.4 ms |
+| | App | 76.5 ms | 16.1 ms | 95.3 ms | 37.0 ms |
+| restores into an already-running VMM | Python | 39.6 ms | 13.5 ms | 60.4 ms | 30.5 ms |
+| | App | 75.9 ms | 15.1 ms | 91.3 ms | 35.2 ms |
+| resumes an already-restored, paused VM | Python | 25.1 ms | 4.3 ms | 24.5 ms | 4.4 ms |
+| | App | 52.4 ms | 5.1 ms | 49.4 ms | 5.1 ms |
+
+### What keeps VMs distinct
+
+Every VM restored from the snapshot begins with a copy of the same Python
+process, including the state of its random number generators. If the app used TLS
+before the snapshot, then without a reseed every VM would draw the same "random"
+bytes for its keys.
+
+- **The fork reseeds libraries.** OpenSSL, `random` and `tempfile` notice a fork
+  and reseed from the kernel. The hook also reseeds OpenSSL directly, so TLS has
+  two independent protections, and it reseeds NumPy's global generator, which
+  ignores forks. Other code can reset its state in
+  `os.register_at_fork(after_in_child=...)`.
+- **`START` must carry a time and a seed.** The supervisor refuses to run a hook
+  without them.
+- **`START` must match the snapshot.** A different argv or working directory
+  fails, as does `rootfs=`. So does changing an environment variable that Python
+  or the imported code has already read, such as `PYTHONPATH`; give `PREPARE`
+  the same value. `TZ` and `TMPDIR` do apply after the restore.
+- **`PREPARE` refuses leftovers.** It fails if the imports or prime files leave a
+  thread, socket or child process behind. NumPy's OpenBLAS starts threads on a
+  guest with several vCPUs; `OPENBLAS_NUM_THREADS=1` prevents that.
+
+`sudo ../reproduce.sh hook-checks` tests all of this on both VMMs except the
+NumPy reseed, since the test image has no NumPy.
+
+### What a hook gives up
+
+- **Memory layout is the same in every VM from one snapshot:** addresses, stack
+  canaries and `str` hashes. A leak from one VM helps an attacker against the
+  others. Rebuild snapshots often, and limit how many VMs share one.
+- **Some random state escapes the reseed:** a generator that a library creates
+  while it is imported, such as its own `random.Random()` or NumPy
+  `default_rng()`. Check the libraries you import early.
+- **A snapshot belongs to one app of one customer.** It holds their code, and
+  anything in `PREPARE`'s environment, so keep secrets out of that. It cannot be
+  a shared base that gets a customer's disk later.
+
+Use a hook for apps you trust and have checked. Otherwise start the runtime
+after the restore.
+
 ## Files
 
 - `supervisor.c`: the PID 1.
@@ -124,10 +203,12 @@ builds inline-tail EROFS copies of the last two, for comparison.
 - `child_probe.c`, `py_child.py`: test children. Each reports its
   `INSTANCE_ID`, a random value and its wall clock: the C probe over UDP, the
   Python one as an HTTP response.
+- `hook/`: `python_hook.py` and `prime_http.py`, described above, plus the apps
+  that the benchmark (`app.py`) and the checks (`clone_probe.py`) run with them.
 - `build.sh`: builds into `../work`:
   - `initramfs-supervisor.cpio`: supervisor as `/init`, plus the C probe;
   - `ubuntu-supervisor.ext4`: the demo Ubuntu rootfs plus `/supervisor`, the C
-    probe and `py_child.py`. Boot it with `init=/supervisor`; it also serves as
+    probe, `py_child.py` and `hook/`. Boot it with `init=/supervisor`; it also serves as
     the customer disk in the attach tiers;
   - `placeholder.img`: the 1 MiB stand-in drive.
 
@@ -138,7 +219,7 @@ builds inline-tail EROFS copies of the last two, for comparison.
 - `bench_supervisor.py`: timing matrix and clone checks. Its `SETS` name the
   variants each `../reproduce.sh` group runs.
 - `../reproduce.sh` groups `supervisor`, `supervisor-tiny` and `clones` rerun
-  the tiers and clone checks below; `rootfs`, `rootfs-rcu`, `rootfs-pipeline`,
+  the tiers and clone checks below; `hook` and `hook-checks` rerun the hook's; `rootfs`, `rootfs-rcu`, `rootfs-pipeline`,
   `erofs-inline`, `erofs` and `erofs-rcu` rerun the OCI tables.
 
 ## Results
@@ -247,8 +328,8 @@ Each row uses the fastest memory setup from `../README.md`:
 
 The clock, reseed and network fixes take about 50 µs when memory is already
 resident. Python's own startup takes 21–23 ms even in the best case, so heavy
-runtimes gain little from launching on restore. Give them one snapshot per env
-config, or a runtime hook that reads config after restore.
+runtimes gain little from launching on restore; the hook above starts Python
+before the snapshot instead.
 
 The result files also split each run into VM, `START` and child phases. With
 the `full` kernel the child sometimes runs before the supervisor's reply reaches

@@ -44,7 +44,8 @@ few milliseconds.
   mitigations.
 - `supervisor/`: a PID 1 that launches the customer's process after a restore,
   with env vars sent from the host, and makes each clone unique (clock, RNG,
-  network). See `supervisor/README.md`.
+  network). An opt-in hook starts Python before the snapshot. See
+  `supervisor/README.md`.
 - `tools/`: bpftrace scripts and reports used to find where time went; see
   `tools/README.md`.
 
@@ -96,6 +97,7 @@ p90 and every run; `sudo ./reproduce.sh` with no group lists the exceptions.
 | `profile` | `bench.py profile-full.json`, 3 runs, then `tools/gaps.py` | the profiled `full` boot |
 | `repo-scripts` | the repo's `*/with_snapshot/snapshot_bench.sh`, `RESTORE_RUNS=5` | the repo-script baselines |
 | `supervisor`, `supervisor-tiny`, `clones` | `supervisor/bench_supervisor.py` | Launching customer code on restore |
+| `hook`, `hook-checks` | `supervisor/bench_supervisor.py` | none; see `supervisor/README.md` |
 | `rootfs`, `rootfs-rcu`, `rootfs-pipeline`, `erofs-inline`, `erofs`, `erofs-rcu`, plus `supervisor` | `supervisor/bench_supervisor.py` | Building fast-starting Linux VMs |
 
 `RUNS=2` gives a quick check of any group. The repo-script rows in the step

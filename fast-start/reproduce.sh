@@ -3,7 +3,8 @@
 # write work/repro/<group>.jsonl, one line per configuration with its median,
 # p90 and every run (bench_supervisor.py groups also keep their console output
 # as <group>.log). profile also writes profile-<fc|ch>.txt, repo-scripts writes
-# repo-scripts-<fc|ch>.csv (one row per run), and clones writes clones.txt.
+# repo-scripts-<fc|ch>.csv (one row per run), and clones and hook-checks write
+# <group>.txt.
 # Run ./setup.sh first.
 #
 # usage: sudo ./reproduce.sh <group>... | all
@@ -24,6 +25,8 @@
 #                                                                     in Building fast-starting Linux VMs
 # supervisor-tiny  @supervisor-tiny on KERNEL=tiny                  (its tiny-kernel comparison)
 # clones           bench_supervisor.py clones, then clones-control  (its clone check)
+# hook             @hook, 20 runs                                   none; see supervisor/README.md
+# hook-checks      bench_supervisor.py hook-checks                  none; see supervisor/README.md
 # rootfs           @rootfs, 20 runs                                 Building fast-starting Linux VMs:
 # rootfs-rcu       @rootfs-rcu with rcu_expedited=1                   attach modes, ext4, expedited RCU,
 # rootfs-pipeline  @rootfs-pipeline with PIPELINE=1                   pipelined START,
@@ -40,7 +43,7 @@ set -euo pipefail
 HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd -- "$HERE/.." && pwd)"
 OUT="$HERE/work/repro"
-GROUPS_ALL=(steps pagecache kernels profile repo-scripts supervisor supervisor-tiny clones
+GROUPS_ALL=(steps pagecache kernels profile repo-scripts supervisor supervisor-tiny clones hook hook-checks
             rootfs rootfs-rcu rootfs-pipeline erofs-inline erofs erofs-rcu)
 
 if [ "$(id -u)" != 0 ]; then
@@ -130,7 +133,7 @@ for g in "$@"; do
             cp "$dir/work/results.csv" "$OUT/repo-scripts-${vmm%%:*}.csv"
         done
         ;;
-    supervisor | supervisor-tiny | rootfs | rootfs-pipeline | erofs-inline | erofs)
+    supervisor | supervisor-tiny | hook | rootfs | rootfs-pipeline | erofs-inline | erofs)
         rcu 0
         case "$g" in
         supervisor-tiny) supervisor "$g" KERNEL=tiny ;;
@@ -139,6 +142,10 @@ for g in "$@"; do
         esac
         ;;
     rootfs-rcu | erofs-rcu) rcu 1; supervisor "$g" ;;
+    hook-checks)
+        rcu 0
+        python3 "$HERE/supervisor/bench_supervisor.py" hook-checks | tee "$OUT/hook-checks.txt"
+        ;;
     clones)
         rcu 0
         for mode in clones clones-control; do

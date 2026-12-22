@@ -5,6 +5,11 @@
 //   cmd=PREPARE  warm=<path>... warmrun=<shell command>...
 //       Read files into the guest page cache so they ship in the snapshot.
 //       Reply, then the host snapshots while the supervisor waits in accept().
+//                [hook=<command>... arg=<argv>... env=K=V... cwd=<dir>]
+//       With hook=, also start the customer's runtime now, as "hook... arg...",
+//       so the snapshot holds it ready to run. It talks to the supervisor on
+//       fd 3, in the same frames: one status= reply when it is ready, then one
+//       to START, which the supervisor forwards. See hook/python_hook.py.
 //   cmd=START    time_ns=<unix ns> seed=<hex> env=K=V... arg=<argv>...
 //                [cwd=<dir>] [hostname=<name>]
 //                [rootfs=<block device> rootfs_size=<bytes> rootfs_fs=<type>
@@ -12,6 +17,8 @@
 //       Make this clone unique, then spawn the customer's process with exactly
 //       the given env: set the wall clock, reseed the kernel RNG, drop the
 //       cached gateway MAC, and posix_spawn argv. Allowed once per boot.
+//       After a PREPARE with hook=, the waiting runtime runs argv instead;
+//       argv and cwd must match PREPARE's, and time_ns and seed are required.
 //       With rootfs=, first mount that disk read-only and switch root into
 //       it, so argv runs from the tenant's filesystem. rootfs_overlay=1 (the
 //       default) puts a tmpfs overlay on top so the whole tree is writable;
@@ -56,6 +63,9 @@
 static const char *guest_ip, *guest_mask, *gateway;
 static int console_fd = -1;
 static int started;
+static int hook_fd = -1;                       // our end of the hook's socketpair
+static char *hook_args[MAX_ITEMS], *hook_cwd;  // the argv and cwd PREPARE gave it
+static int hook_nargs;
 static volatile sig_atomic_t child_exited;
 
 static const char *env_or(const char *key, const char *fallback) {
@@ -242,16 +252,106 @@ static int run_and_wait(const char *cmd) {
     return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 }
 
+// Starts argv in a new session with default signal handling. fd3, if not -1,
+// becomes the child's fd 3.
+static int spawn(pid_t *pid, char **argv, char **envp, const char *cwd, int fd3) {
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", O_RDONLY, 0);
+    int out = console_fd >= 0 ? console_fd : open("/dev/null", O_WRONLY | O_CLOEXEC);
+    posix_spawn_file_actions_adddup2(&fa, out, 1);
+    posix_spawn_file_actions_adddup2(&fa, out, 2);
+    if (fd3 >= 0) posix_spawn_file_actions_adddup2(&fa, fd3, 3);
+    if (cwd) posix_spawn_file_actions_addchdir_np(&fa, cwd);
+    posix_spawnattr_t at;
+    posix_spawnattr_init(&at);
+    sigset_t none, all;
+    sigemptyset(&none);
+    sigfillset(&all);
+    posix_spawnattr_setsigmask(&at, &none);
+    posix_spawnattr_setsigdefault(&at, &all);
+    posix_spawnattr_setflags(&at, POSIX_SPAWN_SETSID | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF);
+    int err = posix_spawnp(pid, argv[0], &fa, &at, argv, envp);
+    posix_spawn_file_actions_destroy(&fa);
+    posix_spawnattr_destroy(&at);
+    return err;
+}
+
+// Reads one reply from the hook. Returns NULL for status=ok, else an error
+// message. Stores its pid= record, if any, in *pid.
+static const char *hook_reply(int fd, int *pid) {
+    static char err[1024];
+    size_t len;
+    char *buf = recv_frame(fd, &len);
+    if (!buf) return "hook exited or timed out";
+    int ok = 0;
+    snprintf(err, sizeof(err), "hook sent no status");
+    FOR_EACH_RECORD(buf, len, key, val, {
+        if (!strcmp(key, "status")) ok = !strcmp(val, "ok");
+        else if (!strcmp(key, "error")) snprintf(err, sizeof(err), "hook: %s", val);
+        else if (!strcmp(key, "pid")) *pid = atoi(val);
+    });
+    free(buf);
+    return ok ? NULL : err;
+}
+
+// Starts "hook... arg..." and waits until it is ready for the snapshot.
+static const char *start_hook(char **argv, char **envp) {
+    int sp[2], pid;
+    pid_t child;
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sp) < 0) return "socketpair failed";
+    int err = spawn(&child, argv, envp, hook_cwd, sp[1]);
+    close(sp[1]);
+    struct timeval tv = {.tv_sec = 60};
+    setsockopt(sp[0], SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    const char *msg = err ? strerror(err) : hook_reply(sp[0], &pid);
+    if (msg) {
+        if (!err) kill(child, SIGKILL);
+        close(sp[0]);
+    } else {
+        hook_fd = sp[0];
+    }
+    return msg;
+}
+
 static void handle_prepare(char *buf, size_t len, struct reply *r) {
     long long t0 = mono_us(), bytes = 0;
-    int failed = 0;
+    int failed = 0, nargv = 0, nenv = 0, have_path = 0;
+    static char *argv[2 * MAX_ITEMS + 1], *envp[MAX_ITEMS + 2];
+    const char *path = DEFAULT_PATH, *hook_err = NULL;
+    if (hook_fd >= 0) {
+        reply_add(r, "status=error");
+        reply_add(r, "error=already prepared with a hook");
+        return;
+    }
+    hook_nargs = 0;
+    hook_cwd = NULL;
     FOR_EACH_RECORD(buf, len, key, val, {
         if (!strcmp(key, "warm")) bytes += warm_path(val);
         else if (!strcmp(key, "warmrun") && run_and_wait(val) != 0) failed++;
+        else if (!strcmp(key, "hook") && nargv < MAX_ITEMS) argv[nargv++] = val;
+        else if (!strcmp(key, "arg") && hook_nargs < MAX_ITEMS) hook_args[hook_nargs++] = strdup(val);
+        else if (!strcmp(key, "cwd")) hook_cwd = strdup(val);
+        else if (!strcmp(key, "env") && nenv < MAX_ITEMS) {
+            envp[nenv++] = val;
+            if (!strncmp(val, "PATH=", 5)) {
+                have_path = 1;
+                path = val + 5;
+            }
+        }
     });
+    if (nargv && !failed) {
+        for (int i = 0; i < hook_nargs; i++) argv[nargv++] = hook_args[i];
+        argv[nargv] = NULL;
+        if (!have_path) envp[nenv++] = "PATH=" DEFAULT_PATH;
+        envp[nenv] = NULL;
+        setenv("PATH", path, 1);  // posix_spawnp searches the supervisor's own PATH
+        hook_err = start_hook(argv, envp);
+    }
     sync();
-    reply_add(r, "status=%s", failed ? "error" : "ok");
+    reply_add(r, "status=%s", failed || hook_err ? "error" : "ok");
     if (failed) reply_add(r, "error=%d warmrun command(s) failed", failed);
+    else if (hook_err) reply_add(r, "error=%s", hook_err);
     reply_add(r, "warm_bytes=%lld", bytes);
     reply_add(r, "prepare_us=%lld", mono_us() - t0);
 }
@@ -406,6 +506,21 @@ static void handle_start(char *buf, size_t len, struct reply *r) {
         return;
     }
 
+    if (hook_fd >= 0) {
+        const char *err = NULL;
+        int same = narg == hook_nargs;
+        for (int i = 0; same && i < narg; i++) same = !strcmp(argv[i], hook_args[i]);
+        if (!same) err = "argv differs from PREPARE's";
+        else if (strcmp(cwd ? cwd : "", hook_cwd ? hook_cwd : "")) err = "cwd differs from PREPARE's";
+        else if (rootfs) err = "rootfs= does not work with a hook, which already runs from its own root";
+        else if (!time_ns || !seed) err = "a hook needs time_ns and seed, or every clone would repeat the same random bytes";
+        if (err) {
+            reply_add(r, "status=error");
+            reply_add(r, "error=%s", err);
+            return;
+        }
+    }
+
     long long t_clock = t0, skew_us = 0;
     if (time_ns) {
         long long ns = atoll(time_ns);
@@ -417,6 +532,11 @@ static void handle_start(char *buf, size_t len, struct reply *r) {
     }
     int reseeded = seed ? reseed_kernel_rng(seed) == 0 : 0;
     long long t_seed = mono_us();
+    if (hook_fd >= 0 && !reseeded) {
+        reply_add(r, "status=error");
+        reply_add(r, "error=could not reseed the kernel RNG");
+        return;
+    }
     forget_gateway_mac();
     if (hostname && sethostname(hostname, strlen(hostname)) < 0) logf_("supervisor: sethostname failed: %s\n", strerror(errno));
     long long t_net = mono_us();
@@ -430,34 +550,33 @@ static void handle_start(char *buf, size_t len, struct reply *r) {
     }
     long long t_rootfs = mono_us();
 
-    // posix_spawnp searches the supervisor's own PATH.
-    setenv("PATH", path, 1);
-    posix_spawn_file_actions_t fa;
-    posix_spawn_file_actions_init(&fa);
-    posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", O_RDONLY, 0);
-    int out = console_fd >= 0 ? console_fd : open("/dev/null", O_WRONLY | O_CLOEXEC);
-    posix_spawn_file_actions_adddup2(&fa, out, 1);
-    posix_spawn_file_actions_adddup2(&fa, out, 2);
-    if (cwd) posix_spawn_file_actions_addchdir_np(&fa, cwd);
-    posix_spawnattr_t at;
-    posix_spawnattr_init(&at);
-    sigset_t none, all;
-    sigemptyset(&none);
-    sigfillset(&all);
-    posix_spawnattr_setsigmask(&at, &none);
-    posix_spawnattr_setsigdefault(&at, &all);
-    posix_spawnattr_setflags(&at, POSIX_SPAWN_SETSID | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF);
-    pid_t pid;
-    int err = posix_spawnp(&pid, argv[0], &fa, &at, argv, envp);
-    posix_spawn_file_actions_destroy(&fa);
-    posix_spawnattr_destroy(&at);
-    long long t_spawn = mono_us();
-
-    if (err) {
-        reply_add(r, "status=error");
-        reply_add(r, "error=spawn %s: %s", argv[0], strerror(err));
-        return;
+    pid_t pid = 0;
+    if (hook_fd >= 0) {
+        // Forward START as it came, plus the default PATH if it named none.
+        static const char default_path[] = "env=PATH=" DEFAULT_PATH;
+        size_t extra = have_path ? 0 : sizeof(default_path);
+        uint32_t be = htonl(len + extra);
+        const char *err = "hook exited";
+        if (io_full(hook_fd, &be, 4, 1) == 0 && io_full(hook_fd, buf, len, 1) == 0 &&
+            io_full(hook_fd, (char *)default_path, extra, 1) == 0)
+            err = hook_reply(hook_fd, &pid);
+        if (err) {  // the hook may have refused; it still waits for a START it can accept
+            reply_add(r, "status=error");
+            reply_add(r, "error=%s", err);
+            return;
+        }
+        close(hook_fd);
+        hook_fd = -1;
+    } else {
+        setenv("PATH", path, 1);  // posix_spawnp searches the supervisor's own PATH
+        int err = spawn(&pid, argv, envp, cwd, -1);
+        if (err) {
+            reply_add(r, "status=error");
+            reply_add(r, "error=spawn %s: %s", argv[0], strerror(err));
+            return;
+        }
     }
+    long long t_spawn = mono_us();
     started = 1;
     logf_("supervisor: started %s as pid %d\n", argv[0], pid);
     reply_add(r, "status=ok");
